@@ -755,9 +755,11 @@ pipe_fasync(int fd, struct file *filp, int on)
 	if (filp->f_mode & FMODE_READ)
 		retval = fasync_helper(fd, filp, on, &pipe->fasync_readers);
 	if ((filp->f_mode & FMODE_WRITE) && retval >= 0) {
+		int read_ret = retval;
+
 		retval = fasync_helper(fd, filp, on, &pipe->fasync_writers);
-		if (retval < 0 && (filp->f_mode & FMODE_READ))
-			/* this can happen only if on == T */
+		/* Undo only a reader entry added by this call. */
+		if (retval < 0 && read_ret > 0)
 			fasync_helper(-1, filp, 0, &pipe->fasync_readers);
 	}
 	mutex_unlock(&pipe->mutex);
@@ -1413,11 +1415,14 @@ out_revert_acct:
  */
 struct pipe_inode_info *get_pipe_info(struct file *file, bool for_splice)
 {
-	struct pipe_inode_info *pipe = file->private_data;
+	struct pipe_inode_info *pipe;
 
-	if (!pipe)
+	file = verify_file(file, &pipefifo_fops) ?:
+	       verify_file(file, &pipeanon_fops);
+	if (!file)
 		return NULL;
-	if (file->f_op != &pipefifo_fops && file->f_op != &pipeanon_fops)
+	pipe = file->private_data;
+	if (!pipe)
 		return NULL;
 	if (for_splice && pipe_has_watch_queue(pipe))
 		return NULL;

@@ -524,7 +524,8 @@ static int ad4080_setup(struct iio_dev *indio_dev)
 		return ret;
 
 	ret = regmap_write(st->regmap, AD4080_REG_INTERFACE_CONFIG_A,
-			   AD4080_INTERFACE_CONFIG_A_SDO_ENABLE);
+			   AD4080_INTERFACE_CONFIG_A_SDO_ENABLE |
+			   AD4080_INTERFACE_CONFIG_A_ADDR_ASC);
 	if (ret)
 		return ret;
 
@@ -549,6 +550,11 @@ static int ad4080_setup(struct iio_dev *indio_dev)
 		return ret;
 
 	ret = iio_backend_num_lanes_set(st->back, st->num_lanes);
+	if (ret)
+		return ret;
+
+	ret = iio_backend_data_size_set(st->back,
+					st->info->channels[0].scan_type.realbits);
 	if (ret)
 		return ret;
 
