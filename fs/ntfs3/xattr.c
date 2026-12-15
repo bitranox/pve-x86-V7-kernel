@@ -146,26 +146,32 @@ static int ntfs_read_ea(struct ntfs_inode *ni, struct EA_FULL **ea,
 	for (off = 0; off < size; off += ea_size) {
 		const struct EA_FULL *ef = Add2Ptr(ea_p, off);
 		u32 bytes = size - off;
-
-		/* Check if we can use field ea->size. */
-		if (bytes < sizeof(ef->size))
-			goto out1;
-
-		if (ef->size) {
-			ea_size = le32_to_cpu(ef->size);
-			if (ea_size > bytes)
-				goto out1;
-			continue;
-		}
+		u32 packed_size;
 
 		/* Check if we can use fields ef->name_len and ef->elength. */
 		if (bytes < offsetof(struct EA_FULL, name))
 			goto out1;
 
-		ea_size = ALIGN(struct_size(ef, name,
-					    1 + ef->name_len +
-						    le16_to_cpu(ef->elength)),
-				4);
+		/*
+		 * The name and the value have to fit in the entry whether or
+		 * not ef->size is set, because ntfs_get_ea() copies elength
+		 * bytes out of this buffer and checks them only against the
+		 * caller supplied buffer size.
+		 */
+		packed_size =
+			ALIGN(struct_size(ef, name,
+					  1 + ef->name_len +
+						  le16_to_cpu(ef->elength)),
+			      4);
+
+		if (ef->size) {
+			ea_size = le32_to_cpu(ef->size);
+			if (ea_size > bytes || packed_size > ea_size)
+				goto out1;
+			continue;
+		}
+
+		ea_size = packed_size;
 		if (ea_size > bytes)
 			goto out1;
 	}
@@ -596,15 +602,17 @@ static noinline int ntfs_set_acl_ex(struct mnt_idmap *idmap,
 				    struct inode *inode, struct posix_acl *acl,
 				    int type, bool init_acl)
 {
+	struct ntfs_inode *ni = ntfs_i(inode);
 	const char *name;
-	size_t size, name_len;
-	void *value;
-	int err;
+	size_t size, name_len, required;
+	void *value, *old_value = NULL;
+	int err, old_len = -ENODATA;
+	bool acl_committed = false;
 	int flags;
 	umode_t mode;
 
 	/* Avoid any operation if inode is bad. */
-	if (unlikely(is_bad_ni(ntfs_i(inode))))
+	if (unlikely(is_bad_ni(ni)))
 		return -EINVAL;
 
 	if (S_ISLNK(inode->i_mode))
@@ -646,7 +654,38 @@ static noinline int ntfs_set_acl_ex(struct mnt_idmap *idmap,
 		flags = 0;
 	}
 
-	err = ntfs_set_ea(inode, name, name_len, value, size, flags, 0, NULL);
+	ni_lock(ni);
+	if (!init_acl) {
+		/* Save the old xattr for rollback. */
+		old_len = ntfs_get_ea(inode, name, name_len, NULL, 0,
+				      &required);
+		if (old_len >= 0) {
+			/* kmalloc(0) returns the non-NULL ZERO_SIZE_PTR. */
+			old_value = kmalloc(old_len, GFP_NOFS);
+			if (!old_value) {
+				err = -ENOMEM;
+				goto out_unlock;
+			}
+			err = ntfs_get_ea(inode, name, name_len, old_value,
+					  old_len, &required);
+			if (err != old_len) {
+				kfree(old_value);
+				old_value = NULL;
+				if (err >= 0)
+					err = -EIO;
+				goto out_unlock;
+			}
+		} else if (old_len != -ENODATA) {
+			err = old_len;
+			goto out_unlock;
+		}
+	}
+	err = ntfs_set_ea(inode, name, name_len, value, size, flags, true,
+			  NULL);
+	if (!err)
+		acl_committed = true;
+out_unlock:
+	ni_unlock(ni);
 	if (err == -ENODATA && !size)
 		err = 0; /* Removing non existed xattr. */
 	if (err)
@@ -657,6 +696,35 @@ static noinline int ntfs_set_acl_ex(struct mnt_idmap *idmap,
 		inode->i_mode = mode;
 		err = ntfs_save_wsl_perm(inode, NULL);
 		if (err) {
+			if (acl_committed) {
+				int undo_err;
+
+				if (old_len >= 0) {
+					/*
+					 * A removed or zero-length xattr must
+					 * be recreated without XATTR_REPLACE.
+					 */
+					int undo_flags = acl && old_len ?
+						XATTR_REPLACE : 0;
+
+					undo_err = ntfs_set_ea(inode, name,
+							       name_len, old_value,
+							       old_len, undo_flags,
+							       false, NULL);
+				} else {
+					undo_err = ntfs_set_ea(inode, name,
+							       name_len, NULL, 0,
+							       XATTR_REPLACE,
+							       false, NULL);
+				}
+				if (undo_err) {
+					ntfs_set_state(ni->mi.sbi,
+						       NTFS_DIRTY_ERROR);
+					ntfs_inode_err(inode,
+						       "Failed to undo the ACL xattr: %d",
+						       undo_err);
+				}
+			}
 			inode->i_mode = old_mode;
 			goto out;
 		}
@@ -667,6 +735,7 @@ static noinline int ntfs_set_acl_ex(struct mnt_idmap *idmap,
 	mark_inode_dirty(inode);
 
 out:
+	kfree(old_value);
 	kfree(value);
 
 	return err;
@@ -851,6 +920,12 @@ out:
 	return err;
 }
 
+static bool ntfs_is_reserved_lxattr(const char *name)
+{
+	return !strcmp(name, "$LXUID") || !strcmp(name, "$LXGID") ||
+	       !strcmp(name, "$LXMOD") || !strcmp(name, "$LXDEV");
+}
+
 /*
  * ntfs_setxattr - inode_operations::setxattr
  */
@@ -867,7 +942,9 @@ static noinline int ntfs_setxattr(const struct xattr_handler *handler,
 	if (!strcmp(name, SYSTEM_DOS_ATTRIB)) {
 		if (sizeof(u8) != size)
 			goto out;
-		new_fa = cpu_to_le32(*(u8 *)value);
+		/* system.dos_attrib only covers the low DOS attribute byte. */
+		new_fa = (ni->std_fa & ~cpu_to_le32(0xff)) |
+			 cpu_to_le32(*(u8 *)value);
 		goto set_new_fa;
 	}
 
@@ -952,6 +1029,12 @@ set_new_fa:
 			mark_inode_dirty(&ni->vfs_inode);
 		}
 		ni_unlock(ni);
+		goto out;
+	}
+
+	/* Do not allow non privileged users to change $LXUID/$LXGID... */
+	if (ntfs_is_reserved_lxattr(name) && !capable(CAP_SYS_ADMIN)) {
+		err = -EPERM;
 		goto out;
 	}
 
