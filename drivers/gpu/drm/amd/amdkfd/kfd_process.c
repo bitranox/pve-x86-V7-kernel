@@ -679,7 +679,7 @@ static void kfd_procfs_add_sysfs_files(struct kfd_process *p)
 
 void kfd_procfs_del_queue(struct queue *q)
 {
-	if (!q)
+	if (!q || !q->process->kobj)
 		return;
 
 	kobject_del(&q->kobj);
@@ -858,6 +858,7 @@ int kfd_create_process_sysfs(struct kfd_process *process)
 	if (ret) {
 		pr_warn("Creating procfs pid directory failed");
 		kobject_put(process->kobj);
+		process->kobj = NULL;
 		return ret;
 	}
 
@@ -908,7 +909,7 @@ static void kfd_process_free_id(struct kfd_process *process)
 {
 	struct kfd_process *primary_process;
 
-	if (process->context_id != KFD_CONTEXT_ID_PRIMARY)
+	if (process->context_id == KFD_CONTEXT_ID_PRIMARY)
 		return;
 
 	primary_process = kfd_lookup_process_by_mm(process->lead_thread->mm);
@@ -1143,6 +1144,7 @@ static void kfd_process_destroy_pdds(struct kfd_process *p)
 		}
 
 		atomic_dec(&pdd->dev->kfd->kfd_processes_count);
+		mutex_destroy(&pdd->doorbell_mutex);
 
 		kfree(pdd);
 		p->pdds[i] = NULL;
@@ -1197,7 +1199,7 @@ static void kfd_process_remove_sysfs(struct kfd_process *p)
 /*
  * If any GPU is ongoing reset, wait for reset complete.
  */
-static void kfd_process_wait_gpu_reset_complete(struct kfd_process *p)
+void kfd_process_wait_gpu_reset_complete(struct kfd_process *p)
 {
 	int i;
 
@@ -1300,6 +1302,7 @@ static void kfd_process_table_remove(struct kfd_process *p)
 
 void kfd_process_notifier_release_internal(struct kfd_process *p)
 {
+	struct mm_struct *mm = p->mm;
 	int i;
 
 	kfd_process_table_remove(p);
@@ -1343,6 +1346,9 @@ void kfd_process_notifier_release_internal(struct kfd_process *p)
 
 		srcu_read_unlock(&kfd_processes_srcu, idx);
 	}
+
+	if (p->context_id != KFD_CONTEXT_ID_PRIMARY && mm)
+		mmdrop(mm);
 
 	if (p->context_id == KFD_CONTEXT_ID_PRIMARY)
 		mmu_notifier_put(&p->mmu_notifier);
@@ -1663,6 +1669,10 @@ struct kfd_process *create_process(const struct task_struct *thread, bool primar
 		goto err_alloc_id;
 	}
 
+	/* The primary's MMU notifier holds its mm; a secondary holds its own */
+	if (!primary)
+		mmgrab(process->mm);
+
 	kfd_unref_process(process);
 	get_task_struct(process->lead_thread);
 
@@ -1715,6 +1725,7 @@ struct kfd_process_device *kfd_create_process_device_data(struct kfd_node *dev,
 	pdd->dev = dev;
 	INIT_LIST_HEAD(&pdd->qpd.queues_list);
 	INIT_LIST_HEAD(&pdd->qpd.priv_queue_list);
+	mutex_init(&pdd->doorbell_mutex);
 	pdd->qpd.dqm = dev->dqm;
 	pdd->qpd.pqm = &p->pqm;
 	pdd->qpd.evicted = 0;

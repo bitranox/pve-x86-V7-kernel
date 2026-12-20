@@ -62,6 +62,7 @@ static atomic_t fence_seq = ATOMIC_INIT(0);
 
 struct amdgpu_amdkfd_fence *amdgpu_amdkfd_fence_create(u64 context,
 				struct mm_struct *mm,
+				struct mm_struct *process_mm,
 				struct svm_range_bo *svm_bo,
 				u16 context_id)
 {
@@ -71,9 +72,11 @@ struct amdgpu_amdkfd_fence *amdgpu_amdkfd_fence_create(u64 context,
 	if (fence == NULL)
 		return NULL;
 
-	/* This reference gets released in amdkfd_fence_release */
+	/* These references get released in amdkfd_fence_release */
 	mmgrab(mm);
 	fence->mm = mm;
+	mmgrab(process_mm);
+	fence->process_mm = process_mm;
 	get_task_comm(fence->timeline_name, current);
 	spin_lock_init(&fence->lock);
 	fence->svm_bo = svm_bo;
@@ -133,7 +136,7 @@ static bool amdkfd_fence_enable_signaling(struct dma_fence *f)
 	 * Therefore, this fence is amdgpu_amdkfd_fence->eviction_fence.
 	 */
 	if (!fence->svm_bo) {
-		if (!kgd2kfd_schedule_evict_and_restore_process(fence->mm, fence->context_id, f))
+		if (!kgd2kfd_schedule_evict_and_restore_process(fence->process_mm, fence->context_id, f))
 			return true;
 	} else {
 		if (!svm_range_schedule_evict_svm_bo(fence))
@@ -161,6 +164,7 @@ static void amdkfd_fence_release(struct dma_fence *f)
 		return; /* Not an amdgpu_amdkfd_fence */
 
 	mmdrop(fence->mm);
+	mmdrop(fence->process_mm);
 	kfree_rcu(f, rcu);
 }
 
