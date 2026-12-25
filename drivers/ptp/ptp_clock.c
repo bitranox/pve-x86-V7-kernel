@@ -436,6 +436,10 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
 	dev_set_drvdata(&ptp->dev, ptp);
 	dev_set_name(&ptp->dev, "ptp%d", ptp->index);
 
+	/* Debugfs initialization */
+	snprintf(debugfsname, sizeof(debugfsname), "ptp%d", ptp->index);
+	ptp->debugfs_root = debugfs_create_dir(debugfsname, NULL);
+
 	/* Create a posix clock and link it to the device. */
 	err = posix_clock_register(&ptp->clock, &ptp->dev);
 	if (err) {
@@ -451,9 +455,6 @@ struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info,
 		return ERR_PTR(err);
 	}
 
-	/* Debugfs initialization */
-	snprintf(debugfsname, sizeof(debugfsname), "ptp%d", ptp->index);
-	ptp->debugfs_root = debugfs_create_dir(debugfsname, NULL);
 	if (info->n_per_lp > 0 && info->perout_loopback) {
 		debugfs_create_file("n_perout_loopback", 0400, ptp->debugfs_root,
 				    ptp, &ptp_n_perout_loopback_fops);
@@ -496,6 +497,11 @@ static int unregister_vclock(struct device *dev, void *data)
 
 int ptp_clock_unregister(struct ptp_clock *ptp)
 {
+	/*
+	 * Stop and drain virtual-clock creation and deletion before walking the
+	 * children. Do not hold n_vclocks_mux while waiting for sysfs callbacks.
+	 */
+	ptp_vclock_remove_sysfs(ptp);
 	if (ptp_vclock_in_use(ptp)) {
 		device_for_each_child(&ptp->dev, NULL, unregister_vclock);
 	}

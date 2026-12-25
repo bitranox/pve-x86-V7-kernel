@@ -247,8 +247,8 @@ static void smb_direct_disconnect_rdma_work(struct work_struct *work)
 	struct smbdirect_socket *sc =
 		container_of(work, struct smbdirect_socket, disconnect_work);
 
-	if (sc->first_error == 0)
-		sc->first_error = -ECONNABORTED;
+	if (READ_ONCE(sc->first_error) == 0)
+		WRITE_ONCE(sc->first_error, -ECONNABORTED);
 
 	/*
 	 * make sure this and other work is not queued again
@@ -260,6 +260,9 @@ static void smb_direct_disconnect_rdma_work(struct work_struct *work)
 	disable_work(&sc->recv_io.posted.refill_work);
 	disable_delayed_work(&sc->idle.timer_work);
 	disable_work(&sc->idle.immediate_work);
+
+	/* Pairs with smp_rmb() in __SMBDIRECT_CHECK_STATUS_FAILED(). */
+	smp_wmb();
 
 	switch (sc->status) {
 	case SMBDIRECT_SOCKET_NEGOTIATE_NEEDED:
@@ -304,8 +307,8 @@ static void smb_direct_disconnect_rdma_work(struct work_struct *work)
 static void
 smb_direct_disconnect_rdma_connection(struct smbdirect_socket *sc)
 {
-	if (sc->first_error == 0)
-		sc->first_error = -ECONNABORTED;
+	if (READ_ONCE(sc->first_error) == 0)
+		WRITE_ONCE(sc->first_error, -ECONNABORTED);
 
 	/*
 	 * make sure other work (than disconnect_work) is
@@ -316,6 +319,9 @@ smb_direct_disconnect_rdma_connection(struct smbdirect_socket *sc)
 	disable_work(&sc->recv_io.posted.refill_work);
 	disable_work(&sc->idle.immediate_work);
 	disable_delayed_work(&sc->idle.timer_work);
+
+	/* Pairs with smp_rmb() in __SMBDIRECT_CHECK_STATUS_FAILED(). */
+	smp_wmb();
 
 	switch (sc->status) {
 	case SMBDIRECT_SOCKET_RESOLVE_ADDR_FAILED:
@@ -471,8 +477,6 @@ static void free_transport(struct smb_direct_transport *t)
 	disable_work_sync(&sc->disconnect_work);
 	if (sc->status < SMBDIRECT_SOCKET_DISCONNECTING)
 		smb_direct_disconnect_rdma_work(&sc->disconnect_work);
-	if (sc->status < SMBDIRECT_SOCKET_DISCONNECTED)
-		wait_event(sc->status_wait, sc->status == SMBDIRECT_SOCKET_DISCONNECTED);
 
 	/*
 	 * Wake up all waiters in all wait queues
@@ -490,6 +494,16 @@ static void free_transport(struct smb_direct_transport *t)
 
 	if (sc->rdma.cm_id)
 		rdma_lock_handler(sc->rdma.cm_id);
+
+	/*
+	 * Don't wait for RDMA_CM_EVENT_DISCONNECTED. With the handler locked,
+	 * stop waiting and prevent the event handler from draining the QP while
+	 * it is destroyed below.
+	 */
+	if (sc->status < SMBDIRECT_SOCKET_DISCONNECTED) {
+		sc->status = SMBDIRECT_SOCKET_DISCONNECTED;
+		smb_direct_disconnect_wake_up_all(sc);
+	}
 
 	if (sc->ib.qp) {
 		ib_drain_qp(sc->ib.qp);
@@ -1538,8 +1552,9 @@ static int smb_direct_post_send_data(struct smbdirect_socket *sc,
 					       sc->status != SMBDIRECT_SOCKET_CONNECTED);
 		if (sc->status != SMBDIRECT_SOCKET_CONNECTED)
 			ret = -ENOTCONN;
+		/* we already have a send credit to give back */
 		if (ret < 0)
-			goto credit_failed;
+			goto header_failed;
 
 		new_credits = manage_credits_prior_sending(sc);
 	}
@@ -1588,15 +1603,21 @@ static int smb_direct_post_send_data(struct smbdirect_socket *sc,
 	if (ret)
 		goto err;
 
+	/*
+	 * From here msg is moved to send_ctx
+	 * and we should not free it explicitly.
+	 */
+
 	if (send_ctx == &_send_ctx) {
 		ret = smb_direct_flush_send_list(sc, send_ctx, true);
 		if (ret)
-			goto err;
+			goto flush_failed;
 	}
 
 	return 0;
 err:
 	smb_direct_free_sendmsg(sc, msg);
+flush_failed:
 header_failed:
 	atomic_inc(&sc->send_io.credits.count);
 credit_failed:
@@ -1833,7 +1854,6 @@ static int smb_direct_rdma_xmit(struct smb_direct_transport *t,
 		if (desc_buf_len > buf_len) {
 			desc_buf_len = buf_len;
 			desc[i].length = cpu_to_le32(desc_buf_len);
-			buf_len = 0;
 		}
 
 		credits_needed += calc_rw_credits(sc, desc_buf, desc_buf_len);

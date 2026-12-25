@@ -206,6 +206,10 @@ static int bind_map_addr(const struct sock *sk, struct sockaddr *addr,
 		/* see __inet_bind(), we only want to allow
 		 * AF_UNSPEC if the address is INADDR_ANY
 		 */
+		addr4 = (struct sockaddr_in *)addr;
+		/* Length check from inet_bind_sk() */
+		if (addrlen < sizeof(struct sockaddr_in))
+			return -EINVAL;
 		if (addr4->sin_addr.s_addr != htonl(INADDR_ANY))
 			return -EAFNOSUPPORT;
 		family = AF_INET;
@@ -699,12 +703,24 @@ int aa_inet_bind_perm(struct socket *sock, struct sockaddr *addr,
 int aa_inet_connect_perm(struct socket *sock, struct sockaddr *addr,
 			 int addrlen)
 {
-	struct stored_match_addr laddr;
+	struct stored_match_addr laddr, praddr;
 	struct match_addr raddr;
 
-	/* disconnect socket */
+	/*
+	 * disconnect socket: mediate as a connect to the current peer
+	 * (none if not connected). aa_sk_perm() can not be used as fine
+	 * grained inet policy only grants connect after the address match.
+	 */
 	if (addr->sa_family == AF_UNSPEC)
-		return 0;
+		return sk_has_perm2(sock->sk, OP_CONNECT, AA_MAY_CONNECT,
+				    profile, ad,
+				    map_sock_addr(sock, ADDR_LOCAL, &laddr, &ad),
+				    map_sock_addr(sock, ADDR_REMOTE, &praddr,
+						  &ad),
+				    profile_remote_perm(profile, sock->sk,
+							AA_MAY_CONNECT,
+							&praddr.maddr,
+							&laddr.maddr, &ad));
 	if (addrlen < offsetofend(struct sockaddr, sa_family))
 		return -EINVAL;
 
