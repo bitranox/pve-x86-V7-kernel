@@ -103,13 +103,24 @@ struct displayid_block {
 	u8 num_bytes;
 } __packed;
 
+struct displayid_product_id_block {
+	struct displayid_block base;
+	u8 vendor_id[3];
+	__le16 product_code;
+	__le32 serial_number;
+	u8 week_of_manufacture;
+	u8 year_of_manufacture;
+	u8 size_of_product_id_string;
+	u8 product_id_string[];
+} __packed;
+
 struct displayid_tiled_block {
 	struct displayid_block base;
 	u8 tile_cap;
 	u8 topo[3];
 	u8 tile_size[4];
 	u8 tile_pixel_bezel[5];
-	u8 topology_id[8];
+	u8 topology_id[9];
 } __packed;
 
 struct displayid_detailed_timings_1 {

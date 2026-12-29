@@ -555,7 +555,7 @@ static const struct drm_display_mode drm_dmt_modes[] = {
 	/* 0x52 - 1920x1080@60Hz */
 	{ DRM_MODE("1920x1080", DRM_MODE_TYPE_DRIVER, 148500, 1920, 2008,
 		   2052, 2200, 0, 1080, 1084, 1089, 1125, 0,
-		   DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC) },
+		   DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC) },
 	/* 0x44 - 1920x1200@60Hz RB */
 	{ DRM_MODE("1920x1200", DRM_MODE_TYPE_DRIVER, 154000, 1920, 1968,
 		   2000, 2080, 0, 1200, 1203, 1209, 1235, 0,
@@ -2738,6 +2738,62 @@ void drm_edid_get_product_id(const struct drm_edid *drm_edid,
 		memset(id, 0, sizeof(*id));
 }
 EXPORT_SYMBOL(drm_edid_get_product_id);
+
+static bool displayid_is_product_id_block(const struct displayid_iter *iter,
+					  const struct displayid_block *block)
+{
+	return (displayid_version(iter) < DISPLAY_ID_STRUCTURE_VER_20 &&
+		block->tag == DATA_BLOCK_PRODUCT_ID) ||
+		(displayid_version(iter) == DISPLAY_ID_STRUCTURE_VER_20 &&
+		 block->tag == DATA_BLOCK_2_PRODUCT_ID);
+}
+
+/**
+ * drm_edid_get_displayid_product_id - Get the vendor and product identification from DisplayID
+ * @drm_edid: EDID
+ * @id: Where to place the product id
+ *
+ * Return: Zero on success, or a negative errno code otherwise.
+ */
+int drm_edid_get_displayid_product_id(const struct drm_edid *drm_edid,
+				      struct drm_displayid_product_id *id)
+{
+	const struct displayid_block *block;
+	struct displayid_iter iter;
+	int ret = -ENOENT;
+
+	memset(id, 0, sizeof(*id));
+
+	if (!drm_edid)
+		return -EINVAL;
+
+	displayid_iter_edid_begin(drm_edid, &iter);
+	displayid_iter_for_each(block, &iter) {
+		const struct displayid_product_id_block *prod_id =
+			(struct displayid_product_id_block *)block;
+
+		if (!displayid_is_product_id_block(&iter, block))
+			continue;
+
+		if (block->num_bytes < sizeof(*prod_id) - sizeof(prod_id->base))
+			continue;
+
+		id->vendor_id[0] = prod_id->vendor_id[0];
+		id->vendor_id[1] = prod_id->vendor_id[1];
+		id->vendor_id[2] = prod_id->vendor_id[2];
+		id->product_code = prod_id->product_code;
+		id->serial_number = prod_id->serial_number;
+		id->week_of_manufacture = prod_id->week_of_manufacture;
+		id->year_of_manufacture = prod_id->year_of_manufacture;
+
+		ret = 0;
+		break;
+	}
+	displayid_iter_end(&iter);
+
+	return ret;
+}
+EXPORT_SYMBOL(drm_edid_get_displayid_product_id);
 
 static void decode_date(struct seq_buf *s, const struct drm_edid_product_id *id)
 {
@@ -6787,7 +6843,7 @@ out:
 
 static struct drm_display_mode *drm_mode_displayid_detailed(struct drm_device *dev,
 							    const struct displayid_detailed_timings_1 *timings,
-							    bool type_7)
+							    bool type_7, int block_rev)
 {
 	struct drm_display_mode *mode;
 	unsigned int pixel_clock = (timings->pixel_clock[0] |
@@ -6825,7 +6881,8 @@ static struct drm_display_mode *drm_mode_displayid_detailed(struct drm_device *d
 	mode->flags |= vsync_positive ? DRM_MODE_FLAG_PVSYNC : DRM_MODE_FLAG_NVSYNC;
 	mode->type = DRM_MODE_TYPE_DRIVER;
 
-	if (timings->flags & 0x80)
+	/* Type VII block revision 2+ uses bit 7 for YCbCr 4:2:0, not preferred */
+	if ((!type_7 || block_rev < 2) && (timings->flags & 0x80))
 		mode->type |= DRM_MODE_TYPE_PREFERRED;
 	drm_mode_set_name(mode);
 
@@ -6849,7 +6906,8 @@ static int add_displayid_detailed_1_modes(struct drm_connector *connector,
 	for (i = 0; i < num_timings; i++) {
 		struct displayid_detailed_timings_1 *timings = &det->timings[i];
 
-		newmode = drm_mode_displayid_detailed(connector->dev, timings, type_7);
+		newmode = drm_mode_displayid_detailed(connector->dev, timings, type_7,
+						      block->rev & 0x7);
 		if (!newmode)
 			continue;
 
@@ -7502,6 +7560,14 @@ static void drm_parse_tiled_block(struct drm_connector *connector,
 	u8 tile_v_loc, tile_h_loc;
 	u8 num_v_tile, num_h_tile;
 	struct drm_tile_group *tg;
+
+	/* tiled block payload per spec: cap 1 + topo 3 + size 4 + bezel 5 + id 9 = 22 */
+	if (block->num_bytes < 22) {
+		drm_dbg_kms(connector->dev,
+			    "[CONNECTOR:%d:%s] Unexpected tiled block size %u\n",
+			    connector->base.id, connector->name, block->num_bytes);
+		return;
+	}
 
 	w = tile->tile_size[0] | tile->tile_size[1] << 8;
 	h = tile->tile_size[2] | tile->tile_size[3] << 8;

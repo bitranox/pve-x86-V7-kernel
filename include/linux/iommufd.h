@@ -257,7 +257,8 @@ static inline int iommufd_vfio_compat_set_no_iommu(struct iommufd_ctx *ictx)
 #endif /* CONFIG_IOMMUFD */
 
 #if IS_ENABLED(CONFIG_IOMMUFD_DRIVER_CORE)
-int _iommufd_object_depend(struct iommufd_object *obj_dependent,
+int _iommufd_object_depend(struct iommufd_ctx *ictx,
+			   struct iommufd_object *obj_dependent,
 			   struct iommufd_object *obj_depended);
 void _iommufd_object_undepend(struct iommufd_object *obj_dependent,
 			      struct iommufd_object *obj_depended);
@@ -275,7 +276,8 @@ int iommufd_viommu_report_event(struct iommufd_viommu *viommu,
 				enum iommu_veventq_type type, void *event_data,
 				size_t data_len);
 #else /* !CONFIG_IOMMUFD_DRIVER_CORE */
-static inline int _iommufd_object_depend(struct iommufd_object *obj_dependent,
+static inline int _iommufd_object_depend(struct iommufd_ctx *ictx,
+					 struct iommufd_object *obj_dependent,
 					 struct iommufd_object *obj_depended)
 {
 	return -EOPNOTSUPP;
@@ -359,8 +361,10 @@ static inline int iommufd_viommu_report_event(struct iommufd_viommu *viommu,
 		static_assert(__same_type(typeof(*dependent), *depended));     \
 		if (!WARN_ON_ONCE(dependent->member.viommu !=                  \
 				  depended->member.viommu))                    \
-			ret = _iommufd_object_depend(&dependent->member.obj,   \
-						     &depended->member.obj);   \
+			ret = _iommufd_object_depend(                          \
+				dependent->member.viommu->ictx,                \
+				&dependent->member.obj,                        \
+				&depended->member.obj);                        \
 		ret;                                                           \
 	})
 

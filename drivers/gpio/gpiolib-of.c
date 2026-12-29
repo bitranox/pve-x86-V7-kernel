@@ -241,6 +241,13 @@ static void of_gpio_try_fixup_polarity(const struct device_node *np,
 		 */
 		{ "ti,tsc2005",		"reset-gpios",	false },
 #endif
+#if IS_ENABLED(CONFIG_DRM_TOSHIBA_TC358762)
+		/*
+		 * reset is active low, but RPi touchscreen overlays
+		 * specify this as active high
+		 */
+		{"toshiba,tc358762",	"reset-gpios",	false },
+#endif
 	};
 	unsigned int i;
 
@@ -774,6 +781,8 @@ static struct gpio_desc *of_parse_own_gpio(struct device_node *np,
 	ret = of_property_read_u32(chip_np, "#gpio-cells", &tmp);
 	if (ret)
 		return ERR_PTR(ret);
+	if (tmp < 1 || tmp > MAX_PHANDLE_ARGS)
+		return ERR_PTR(-EINVAL);
 
 	gpiospec.np = chip_np;
 	gpiospec.args_count = tmp;
@@ -1210,7 +1219,14 @@ int of_gpiochip_add(struct gpio_chip *chip)
 
 void of_gpiochip_remove(struct gpio_chip *chip)
 {
-	of_node_put(dev_of_node(&chip->gpiodev->dev));
+	struct device_node *np = dev_of_node(&chip->gpiodev->dev);
+
+	for_each_child_of_node_scoped(np, child) {
+		if (of_property_present(child, "gpio-hog"))
+			of_node_clear_flag(child, OF_POPULATED);
+	}
+
+	of_node_put(np);
 }
 
 bool of_gpiochip_instance_match(struct gpio_chip *gc, unsigned int index)

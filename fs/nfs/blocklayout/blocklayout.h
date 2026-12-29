@@ -84,7 +84,7 @@ struct pnfs_block_volume {
 		struct {
 			enum scsi_code_set		code_set;
 			enum scsi_designator_type	designator_type;
-			int				designator_len;
+			u32				designator_len;
 			u8				designator[256];
 			u64				pr_key;
 		} scsi;
@@ -160,11 +160,6 @@ BLK_LSEG2EXT(struct pnfs_layout_segment *lseg)
 {
 	return BLK_LO2EXT(lseg->pls_layout);
 }
-
-struct bl_pipe_msg {
-	struct rpc_pipe_msg msg;
-	wait_queue_head_t *bl_wq;
-};
 
 struct bl_msg_hdr {
 	u8  type;

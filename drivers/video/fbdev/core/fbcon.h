@@ -79,11 +79,15 @@ struct fbcon_par {
 	int    blank_state;
 	int    graphics;
 	bool   initialized;
+	bool   cursor_blink_on;
 	int    rotate;
 	int    cur_rotate;
 	char  *cursor_data;
 	u8    *fontbuffer;
 	u8    *fontdata;
+	unsigned int font_width;
+	unsigned int font_height;
+	unsigned int font_charcount;
 	u8    *cursor_src;
 	u32    cursor_size;
 	u32    fd_size;

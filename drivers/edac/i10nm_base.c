@@ -79,6 +79,7 @@ static struct res_config *res_cfg;
 static int retry_rd_err_log;
 static int decoding_via_mca;
 static bool mem_cfg_2lm;
+static bool no_adxl;
 
 static struct reg_rrl icx_reg_rrl_ddr = {
 	.set_num = 2,
@@ -678,6 +679,7 @@ static struct pci_dev *get_gnr_mdev(struct skx_dev *d, int logical_idx, int *phy
 		if (mdev) {
 			if (logical == logical_idx) {
 				*physical_idx = i;
+				skx_set_mc_mapping(d, i, logical_idx);
 				return mdev;
 			}
 
@@ -786,15 +788,9 @@ static bool i10nm_imc_absent(struct skx_imc *imc)
 	}
 }
 
-static int i10nm_get_ddr_munits(void)
+static int i10nm_get_common_munits(void)
 {
-	struct pci_dev *mdev;
-	void __iomem *mbase;
-	unsigned long size;
 	struct skx_dev *d;
-	int i, lmc, j = 0;
-	u32 reg, off;
-	u64 base;
 
 	list_for_each_entry(d, i10nm_edac_list, list) {
 		d->util_all = pci_get_dev_wrapper(d->seg, d->bus[res_cfg->util_all_bdf.bus],
@@ -808,7 +804,22 @@ static int i10nm_get_ddr_munits(void)
 					       res_cfg->uracu_bdf.fun);
 		if (!d->uracu)
 			return -ENODEV;
+	}
 
+	return 0;
+}
+
+static int i10nm_get_ddr_munits(void)
+{
+	struct pci_dev *mdev;
+	void __iomem *mbase;
+	unsigned long size;
+	struct skx_dev *d;
+	int i, lmc, j = 0;
+	u32 reg, off;
+	u64 base;
+
+	list_for_each_entry(d, i10nm_edac_list, list) {
 		if (I10NM_GET_SCK_BAR(d, reg)) {
 			i10nm_printk(KERN_ERR, "Failed to socket bar\n");
 			return -ENODEV;
@@ -833,6 +844,7 @@ static int i10nm_get_ddr_munits(void)
 
 			mbase = ioremap(base + off, size);
 			if (!mbase) {
+				pci_dev_put(mdev);
 				i10nm_printk(KERN_ERR, "Failed to ioremap 0x%llx\n",
 					     base + off);
 				return -ENODEV;
@@ -1168,6 +1180,10 @@ static int __init i10nm_init(void)
 	mem_cfg_2lm = i10nm_check_2lm(cfg);
 	skx_set_mem_cfg(mem_cfg_2lm);
 
+	rc = i10nm_get_common_munits();
+	if (rc < 0)
+		goto fail;
+
 	rc = i10nm_get_ddr_munits();
 
 	if (i10nm_get_hbm_munits() && rc)
@@ -1208,8 +1224,14 @@ static int __init i10nm_init(void)
 	}
 
 	rc = skx_adxl_get();
-	if (rc)
-		goto fail;
+	if (rc) {
+		/* Decoding errors via MCA banks for 2LM isn't supported yet */
+		if (rc != -ENODEV || mem_cfg_2lm)
+			goto fail;
+		i10nm_printk(KERN_INFO, "ADXL not found, falling back to MCA-based decoding.\n");
+		no_adxl = true;
+		decoding_via_mca = true;
+	}
 
 	opstate_init();
 	mce_register_decode_chain(&i10nm_mce_dec);
@@ -1243,7 +1265,8 @@ static void __exit i10nm_exit(void)
 
 	skx_teardown_debug();
 	mce_unregister_decode_chain(&i10nm_mce_dec);
-	skx_adxl_put();
+	if (!no_adxl)
+		skx_adxl_put();
 	skx_remove();
 }
 

@@ -1370,11 +1370,13 @@ struct btrfs_trans_handle *btrfs_start_trans_remove_block_group(
 	ASSERT(map->start == chunk_offset);
 
 	/*
-	 * We need to reserve 3 + N units from the metadata space info in order
+	 * We need to reserve 4 + N units from the metadata space info in order
 	 * to remove a block group (done at btrfs_remove_chunk() and at
 	 * btrfs_remove_block_group()), which are used for:
 	 *
 	 * 1 unit for adding the free space inode's orphan (located in the tree
+	 * of tree roots).
+	 * 1 unit for updating the free space inode's item (located in the tree
 	 * of tree roots).
 	 * 1 unit for deleting the block group item (located in the extent
 	 * tree).
@@ -1388,7 +1390,7 @@ struct btrfs_trans_handle *btrfs_start_trans_remove_block_group(
 	 * more device items and remove one chunk item), but this is done at
 	 * btrfs_remove_chunk() through a call to check_system_chunk().
 	 */
-	num_items = 3 + map->num_stripes;
+	num_items = 4 + map->num_stripes;
 	btrfs_free_chunk_map(map);
 
 	return btrfs_start_transaction_fallback_global_rsv(root, num_items);
@@ -3920,9 +3922,10 @@ int btrfs_update_block_group(struct btrfs_trans_handle *trans,
  * @num_bytes:	The number of bytes in question
  * @delalloc:   The blocks are allocated for the delalloc write
  *
- * This is called by the allocator when it reserves space. If this is a
- * reservation and the block group has become read only we cannot make the
- * reservation and return -EAGAIN, otherwise this function always succeeds.
+ * This is called by the allocator when it reserves space. On a non-zoned
+ * filesystem, return -EAGAIN if the block group has become read only or the
+ * size class does not match. On a zoned filesystem this function always
+ * succeeds.
  */
 int btrfs_add_reserved_bytes(struct btrfs_block_group *cache,
 			     u64 ram_bytes, u64 num_bytes, bool delalloc,
@@ -3930,13 +3933,24 @@ int btrfs_add_reserved_bytes(struct btrfs_block_group *cache,
 {
 	struct btrfs_space_info *space_info = cache->space_info;
 	enum btrfs_block_group_size_class size_class;
+	bool zoned_ro = false;
 	int ret = 0;
 
 	spin_lock(&space_info->lock);
 	spin_lock(&cache->lock);
 	if (cache->ro) {
-		ret = -EAGAIN;
-		goto out_error;
+		/*
+		 * On a zoned filesystem, do_allocation_zoned() took the range
+		 * before the block group became read only. alloc_offset cannot
+		 * move back past a later allocation, so reserve the range.
+		 * inc_block_group_ro() counted it in bytes_readonly.
+		 */
+		if (!btrfs_is_zoned(cache->fs_info)) {
+			ret = -EAGAIN;
+			goto out_error;
+		}
+		space_info->bytes_readonly -= num_bytes;
+		zoned_ro = true;
 	}
 
 	if (btrfs_block_group_should_use_size_class(cache)) {
@@ -3958,10 +3972,11 @@ int btrfs_add_reserved_bytes(struct btrfs_block_group *cache,
 	btrfs_space_info_update_bytes_may_use(space_info, -ram_bytes);
 
 	/*
-	 * Compression can use less space than we reserved, so wake tickets if
-	 * that happens.
+	 * Compression can use less space than we reserved, and a read only
+	 * zoned block group no longer counts the range in bytes_readonly. Wake
+	 * tickets if either happens.
 	 */
-	if (num_bytes < ram_bytes)
+	if (num_bytes < ram_bytes || zoned_ro)
 		btrfs_try_granting_tickets(space_info);
 	spin_unlock(&space_info->lock);
 
@@ -4470,25 +4485,29 @@ static void reserve_chunk_space(struct btrfs_trans_handle *trans,
 		if (IS_ERR(bg)) {
 			ret = PTR_ERR(bg);
 		} else {
+			int activate_ret;
+
 			/*
 			 * We have a new chunk. We also need to activate it for
 			 * zoned filesystem.
 			 */
-			ret = btrfs_zoned_activate_one_bg(info, true);
-			if (ret < 0)
-				return;
-
-			/*
-			 * If we fail to add the chunk item here, we end up
-			 * trying again at phase 2 of chunk allocation, at
-			 * btrfs_create_pending_block_groups(). So ignore
-			 * any error here. An ENOSPC here could happen, due to
-			 * the cases described at do_chunk_alloc() - the system
-			 * block group we just created was just turned into RO
-			 * mode by a scrub for example, or a running discard
-			 * temporarily removed its free space entries, etc.
-			 */
-			btrfs_chunk_alloc_add_chunk_item(trans, bg);
+			activate_ret = btrfs_zoned_activate_one_bg(info, true);
+			if (activate_ret < 0) {
+				ret = activate_ret;
+			} else {
+				/*
+				 * If we fail to add the chunk item here, we end
+				 * up trying again at phase 2 of chunk allocation,
+				 * at btrfs_create_pending_block_groups(). So
+				 * ignore any error here. An ENOSPC here could
+				 * happen, due to the cases described at
+				 * do_chunk_alloc() - the system block group we
+				 * just created was just turned into RO mode by a
+				 * scrub for example, or a running discard
+				 * temporarily removed its free space entries, etc.
+				 */
+				btrfs_chunk_alloc_add_chunk_item(trans, bg);
+			}
 		}
 	}
 

@@ -102,6 +102,7 @@ static void pci_std_update_resource(struct pci_dev *dev, int resno)
 	}
 
 	pci_write_config_dword(dev, reg, new);
+	dev->saved_config_space[reg / 4] = new;
 	pci_read_config_dword(dev, reg, &check);
 
 	if ((new ^ check) & mask) {
@@ -112,6 +113,7 @@ static void pci_std_update_resource(struct pci_dev *dev, int resno)
 	if (res->flags & IORESOURCE_MEM_64) {
 		new = region.start >> 16 >> 16;
 		pci_write_config_dword(dev, reg + 4, new);
+		dev->saved_config_space[(reg + 4) / 4] = new;
 		pci_read_config_dword(dev, reg + 4, &check);
 		if (check != new) {
 			pci_err(dev, "%s: error updating (high %#010x != %#010x)\n",
@@ -202,6 +204,7 @@ static int pci_revert_fw_address(struct resource *res, struct pci_dev *dev,
 	struct resource *root, *conflict;
 	resource_size_t fw_addr, start, end;
 	const char *res_name = pci_resource_name(dev, resno);
+	int ret;
 
 	fw_addr = pcibios_retrieve_fw_addr(dev, resno);
 	if (!fw_addr)
@@ -218,8 +221,10 @@ static int pci_revert_fw_address(struct resource *res, struct pci_dev *dev,
 		 * If dev is behind a bridge, accesses will only reach it
 		 * if res is inside the relevant bridge window.
 		 */
-		if (pci_upstream_bridge(dev))
-			return -ENXIO;
+		if (pci_upstream_bridge(dev)) {
+			ret = -ENXIO;
+			goto restore;
+		}
 
 		/*
 		 * On the root bus, assume the host bridge will forward
@@ -236,12 +241,16 @@ static int pci_revert_fw_address(struct resource *res, struct pci_dev *dev,
 	if (conflict) {
 		pci_info(dev, "%s %pR: conflicts with %s %pR\n", res_name, res,
 			 conflict->name, conflict);
-		res->start = start;
-		res->end = end;
-		res->flags |= IORESOURCE_UNSET;
-		return -EBUSY;
+		ret = -EBUSY;
+		goto restore;
 	}
 	return 0;
+
+restore:
+	res->start = start;
+	res->end = end;
+	res->flags |= IORESOURCE_UNSET;
+	return ret;
 }
 
 /*

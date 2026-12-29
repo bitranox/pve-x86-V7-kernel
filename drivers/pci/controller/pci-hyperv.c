@@ -768,12 +768,13 @@ static unsigned int hv_msi_get_int_vector(struct irq_data *irqd)
  */
 static void hv_pci_vec_irq_free(struct irq_domain *domain,
 				unsigned int virq,
+				irq_hw_number_t hwirq,
 				unsigned int nr_bm_irqs,
 				unsigned int nr_dom_irqs)
 {
 	struct hv_pci_chip_data *chip_data = domain->host_data;
-	struct irq_data *d = irq_domain_get_irq_data(domain, virq);
-	int first = d->hwirq - HV_PCI_MSI_SPI_START;
+	int first = hwirq - HV_PCI_MSI_SPI_START;
+	struct irq_data *d;
 	int i;
 
 	mutex_lock(&chip_data->map_lock);
@@ -782,19 +783,21 @@ static void hv_pci_vec_irq_free(struct irq_domain *domain,
 			      get_count_order(nr_bm_irqs));
 	mutex_unlock(&chip_data->map_lock);
 	for (i = 0; i < nr_dom_irqs; i++) {
-		if (i)
-			d = irq_domain_get_irq_data(domain, virq + i);
+		d = irq_domain_get_irq_data(domain, virq + i);
 		irq_domain_reset_irq_data(d);
 	}
 
-	irq_domain_free_irqs_parent(domain, virq, nr_dom_irqs);
+	if (nr_dom_irqs)
+		irq_domain_free_irqs_parent(domain, virq, nr_dom_irqs);
 }
 
 static void hv_pci_vec_irq_domain_free(struct irq_domain *domain,
 				       unsigned int virq,
 				       unsigned int nr_irqs)
 {
-	hv_pci_vec_irq_free(domain, virq, nr_irqs, nr_irqs);
+	struct irq_data *d = irq_domain_get_irq_data(domain, virq);
+
+	hv_pci_vec_irq_free(domain, virq, d->hwirq, nr_irqs, nr_irqs);
 }
 
 static int hv_pci_vec_alloc_device_irq(struct irq_domain *domain,
@@ -850,7 +853,11 @@ static int hv_pci_vec_irq_gic_domain_alloc(struct irq_domain *domain,
 	 */
 	d = irq_domain_get_irq_data(domain->parent, virq);
 
-	return d->chip->irq_set_type(d, IRQ_TYPE_EDGE_RISING);
+	ret = d->chip->irq_set_type(d, IRQ_TYPE_EDGE_RISING);
+	if (ret)
+		irq_domain_free_irqs_parent(domain, virq, 1);
+
+	return ret;
 }
 
 static int hv_pci_vec_irq_domain_alloc(struct irq_domain *domain,
@@ -869,7 +876,7 @@ static int hv_pci_vec_irq_domain_alloc(struct irq_domain *domain,
 		ret = hv_pci_vec_irq_gic_domain_alloc(domain, virq + i,
 						      hwirq + i);
 		if (ret) {
-			hv_pci_vec_irq_free(domain, virq, nr_irqs, i);
+			hv_pci_vec_irq_free(domain, virq, hwirq, nr_irqs, i);
 			return ret;
 		}
 
@@ -1197,8 +1204,7 @@ static void _hv_pcifront_read_config(struct hv_pci_dev *hpdev, int where,
 		   PCI_CAPABILITY_LIST) {
 		/* ROM BARs are unimplemented */
 		*val = 0;
-	} else if ((where >= PCI_INTERRUPT_LINE && where + size <= PCI_INTERRUPT_PIN) ||
-		   (where >= PCI_INTERRUPT_PIN && where + size <= PCI_MIN_GNT)) {
+	} else if (where >= PCI_INTERRUPT_LINE && where + size <= PCI_MIN_GNT) {
 		/*
 		 * Interrupt Line and Interrupt PIN are hard-wired to zero
 		 * because this front-end only supports message-signaled
@@ -1240,6 +1246,14 @@ static void _hv_pcifront_read_config(struct hv_pci_dev *hpdev, int where,
 			mb();
 		}
 		spin_unlock_irqrestore(&hbus->config_lock, flags);
+
+		/*
+		 * Make sure PCI_INTERRUPT_LINE and PCI_INTERRUPT_PIN are
+		 * hard-wired to 0, since they may be included in a 32 bit
+		 * read, which is skipped by the above emulation.
+		 */
+		if (where == PCI_INTERRUPT_LINE)
+			*val &= ~0xffff;
 	} else {
 		dev_err(dev, "Attempt to read beyond a function's config space.\n");
 	}
@@ -2119,6 +2133,7 @@ static bool hv_pcie_init_dev_msi_info(struct device *dev, struct irq_domain *dom
 	info->ops->msi_prepare = hv_msi_prepare;
 
 	chip->irq_set_affinity = irq_chip_set_affinity_parent;
+	chip->irq_retrigger = irq_chip_retrigger_hierarchy;
 
 	if (IS_ENABLED(CONFIG_X86))
 		chip->flags |= IRQCHIP_MOVE_DEFERRED;

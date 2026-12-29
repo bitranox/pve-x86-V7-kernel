@@ -178,7 +178,11 @@ int aix_partition(struct parsed_partitions *state)
 		if (lvm_version == 1) {
 			int pp_size_log2 = be16_to_cpu(p->pp_size);
 
-			pp_bytes_size = 1 << pp_size_log2;
+			if (pp_size_log2 < SECTOR_SHIFT || pp_size_log2 >= 32) {
+				put_dev_sector(sect);
+				return 0;
+			}
+			pp_bytes_size = 1U << pp_size_log2;
 			pp_blocks_size = pp_bytes_size / 512;
 			snprintf(tmp, sizeof(tmp),
 				" AIX LVM header version %u found\n",
@@ -227,6 +231,15 @@ int aix_partition(struct parsed_partitions *state)
 		int cur_lv_ix = -1;
 		int next_lp_ix = 1;
 		int lp_ix;
+
+		/*
+		 * pvd was read into a fixed-size struct pvd whose ppe[] array
+		 * holds ARRAY_SIZE(pvd->ppe) entries.  pp_count is an
+		 * unvalidated on-disk __be16, so clamp the scan to the array
+		 * size to avoid walking past the allocation.
+		 */
+		if (numpps > ARRAY_SIZE(pvd->ppe))
+			numpps = ARRAY_SIZE(pvd->ppe);
 
 		for (i = 0; i < numpps; i += 1) {
 			struct ppe *p = pvd->ppe + i;

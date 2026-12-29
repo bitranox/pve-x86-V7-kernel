@@ -445,6 +445,18 @@ int bpf_struct_ops_desc_init(struct bpf_struct_ops_desc *st_ops_desc,
 			goto errout;
 		}
 
+		/*
+		 * A >8 byte return value is passed back in a register pair,
+		 * which the struct_ops trampoline does not preserve (only
+		 * 8 bytes of the return value are saved and restored).
+		 */
+		if (st_ops->func_models[i].ret_size > 8) {
+			pr_warn("func ptr %s in struct %s has a >8 byte return value, which is not supported\n",
+				mname, st_ops->name);
+			err = -EOPNOTSUPP;
+			goto errout;
+		}
+
 		stub_func_addr = *(void **)(st_ops->cfi_stubs + moff);
 		err = prepare_arg_info(btf, st_ops->name, mname,
 				       func_proto, stub_func_addr,
@@ -599,9 +611,10 @@ int bpf_struct_ops_prepare_trampoline(struct bpf_tramp_links *tlinks,
 				      const struct btf_func_model *model,
 				      void *stub_func,
 				      void **_image, u32 *_image_off,
-				      bool allow_alloc)
+				      bool allow_alloc, struct bpf_ksym *ksym)
 {
 	u32 image_off = *_image_off, flags = BPF_TRAMP_F_INDIRECT;
+	struct bpf_tramp_image im = {};
 	void *image = *_image;
 	int size;
 
@@ -626,7 +639,7 @@ int bpf_struct_ops_prepare_trampoline(struct bpf_tramp_links *tlinks,
 		image_off = 0;
 	}
 
-	size = arch_prepare_bpf_trampoline(NULL, image + image_off,
+	size = arch_prepare_bpf_trampoline(&im, image + image_off,
 					   image + image_off + size,
 					   model, flags, tlinks, stub_func);
 	if (size <= 0) {
@@ -635,6 +648,10 @@ int bpf_struct_ops_prepare_trampoline(struct bpf_tramp_links *tlinks,
 		return size ? : -EFAULT;
 	}
 
+	if (ksym) {
+		ksym->fp_start = im.ksym.fp_start;
+		ksym->fp_end = im.ksym.fp_end;
+	}
 	*_image = image;
 	*_image_off = image_off + size;
 	return 0;
@@ -804,6 +821,7 @@ static long bpf_struct_ops_map_update_elem(struct bpf_map *map, void *key,
 		}
 
 		if (prog->type != BPF_PROG_TYPE_STRUCT_OPS ||
+		    prog->aux->attach_btf != st_map->btf ||
 		    prog->aux->attach_btf_id != st_ops_desc->type_id ||
 		    prog->expected_attach_type != i) {
 			bpf_prog_put(prog);
@@ -836,7 +854,8 @@ static long bpf_struct_ops_map_update_elem(struct bpf_map *map, void *key,
 						&st_ops->func_models[i],
 						*(void **)(st_ops->cfi_stubs + moff),
 						&image, &image_off,
-						st_map->image_pages_cnt < MAX_TRAMP_IMAGE_PAGES);
+						st_map->image_pages_cnt < MAX_TRAMP_IMAGE_PAGES,
+						ksym);
 		if (err)
 			goto reset_unlock;
 
@@ -1462,13 +1481,14 @@ void bpf_prog_disassoc_struct_ops(struct bpf_prog *prog)
  * Get a reference to the struct_ops struct (i.e., kdata) associated with a
  * program. Should only be called in BPF program context (e.g., in a kfunc).
  *
- * If the returned pointer is not NULL, it must points to a valid struct_ops.
+ * If the returned pointer is not NULL, it must points to a valid @st_ops.
  * The struct_ops map is not guaranteed to be initialized nor attached.
  * Kernel struct_ops implementers are responsible for tracking and checking
  * the state of the struct_ops if the use case requires an initialized or
  * attached struct_ops.
  */
-void *bpf_prog_get_assoc_struct_ops(const struct bpf_prog_aux *aux)
+void *bpf_prog_get_assoc_struct_ops(const struct bpf_prog_aux *aux,
+				    const struct bpf_struct_ops *st_ops)
 {
 	struct bpf_struct_ops_map *st_map;
 	struct bpf_map *st_ops_assoc;
@@ -1478,6 +1498,8 @@ void *bpf_prog_get_assoc_struct_ops(const struct bpf_prog_aux *aux)
 		return NULL;
 
 	st_map = (struct bpf_struct_ops_map *)st_ops_assoc;
+	if (st_map->st_ops_desc->st_ops != st_ops)
+		return NULL;
 
 	return &st_map->kvalue.data;
 }
